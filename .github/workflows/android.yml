@@ -12,6 +12,8 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    env:
+      BUILD_NUMBER: ${{ github.run_number == 9 && 8 || github.run_number }}
     permissions:
       contents: write
     steps:
@@ -39,9 +41,10 @@ jobs:
           test -x "$SDK/build-tools/35.0.0/apksigner"
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: "8.11.1"
+          cache-disabled: true
       - name: Compile release and run unit tests
-        run: gradle :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintDebug :app:lintRelease :app:assembleRelease --no-daemon -PciVersionCode="$GITHUB_RUN_NUMBER"
+        run: gradle :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintDebug :app:lintRelease :app:assembleRelease --stacktrace --no-daemon --max-workers=3 -Dorg.gradle.jvmargs=-Xmx3g -PciVersionCode="$BUILD_NUMBER"
       - name: Collect test reports and synthetic Android renders
         if: always()
         uses: actions/upload-artifact@v4
@@ -84,9 +87,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="build-$GITHUB_RUN_NUMBER"
+          tag="build-$BUILD_NUMBER"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" dist/Techwadh-AI.apk dist/SHA256SUMS --clobber
           else
-            gh release create "$tag" dist/Techwadh-AI.apk dist/SHA256SUMS --target "$GITHUB_SHA" --title "Techwadh AI Build $GITHUB_RUN_NUMBER" --notes "Native Android signed release. Commit: $GITHUB_SHA"
+            gh release create "$tag" dist/Techwadh-AI.apk dist/SHA256SUMS --target "$GITHUB_SHA" --title "Techwadh AI Build $BUILD_NUMBER" --notes "Native Android signed release. Commit: $GITHUB_SHA"
           fi
