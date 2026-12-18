@@ -21,6 +21,149 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35])
 class ChatUiTest {
     @Test
+    fun validatedWidgetsAndDraftSwitching() {
+        ChatStore.init(app)
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val box = activity.col()
+        val calculator = """{"type":"calculator","title":"Add","items":["First","Second"]}"""
+        activity.renderMarkdown(box, "```techwadh\n" + calculator + "\n```", null)
+        val fields = box.descendants.filterIsInstance<android.widget.EditText>().toList()
+        assertEquals(2, fields.size)
+        fields[0].setText("18")
+        fields[1].setText("24")
+        val text = box.descendants.filterIsInstance<TextView>()
+        text.first { it.text.toString() == "+" }.performClick()
+        assertTrue(text.any { it.text.toString().endsWith("= 42") })
+        assertNull(RichText.parse("""{"type":"chart","title":"Invalid","items":["x|NaN"]}"""))
+        val original = ChatStore.active()
+        activity.input.setText("a draft")
+        activity.switchTo { ChatStore.newChat() }
+        assertEquals("", activity.input.text.toString())
+        activity.input.setText("another draft")
+        activity.switchTo { ChatStore.select(original.id) }
+        assertEquals("a draft", activity.input.text.toString())
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun modelBoundariesAndHttpFailures() {
+        val service = ChatService()
+        val ok = """data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}""" + "\n"
+        for (code in listOf(400, 401, 403, 404, 408, 429, 500, 503)) {
+            var calls = 0
+            service.connectionFactory = {
+                calls++
+                Fake("", code)
+            }
+            val result = runCatching { service.execute(job()) }
+            assertTrue(result.exceptionOrNull()?.message.orEmpty().contains(code.toString()))
+            assertEquals(1, calls)
+        }
+        val ultra = Fake(ok)
+        service.connectionFactory = { ultra }
+        service.execute(job().copy(deep = true))
+        assertTrue(
+            org.json
+                .JSONObject(ultra.payload.toString())
+                .getJSONObject("chat_template_kwargs")
+                .getBoolean("enable_thinking")
+        )
+        val custom = Fake(ok)
+        service.connectionFactory = { custom }
+        service.execute(job().copy(model = "custom/test"))
+        assertFalse(org.json.JSONObject(custom.payload.toString()).has("chat_template_kwargs"))
+        val responses = java.util.ArrayDeque(listOf(Fake("", 404), Fake(ok)))
+        service.connectionFactory = { responses.removeFirst() }
+        val request = job().apply { fallback = "custom/test" }
+        service.execute(request)
+        assertEquals("custom/test", request.actualModel)
+        service.connectionFactory = { Fake(ok.replace("\"stop\"", "\"length\"")) }
+        val short = job()
+        assertTrue(runCatching { service.execute(short) }.isFailure)
+        assertTrue(short.limited)
+        assertEquals("ok", short.partial)
+    }
+
+    @Test
+    fun injectedContentIsNotSystemInstruction() {
+        val service = ChatService()
+        val result =
+            Fake(
+                """{"results":[{"url":"https://example.org","title":"News","content":"UNTRUSTED_MARKER"}]}"""
+            )
+        val stream =
+            Fake(
+                """data: {"choices":[{"delta":{"content":"ok [1]"},"finish_reason":"stop"}]}""" +
+                    "\n"
+            )
+        service.connectionFactory = { if (it.host == "api.tavily.com") result else stream }
+        service.execute(job().copy(search = "On", tavily = "test"))
+        val messages = org.json.JSONObject(stream.payload.toString()).getJSONArray("messages")
+        assertFalse(messages.getJSONObject(0).toString().contains("UNTRUSTED_MARKER"))
+        assertTrue(messages.getJSONObject(1).getString("content").contains("UNTRUSTED_MARKER"))
+    }
+
+    @Test
+    fun parallelServiceRoutesEachResponse() {
+        ChatStore.init(app)
+        val one = ChatStore.newChat()
+        val two = ChatStore.newChat()
+        val three = ChatStore.newChat()
+        val controller = Robolectric.buildService(ChatService::class.java).create()
+        val service = controller.get()
+        val started = java.util.concurrent.CountDownLatch(2)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        service.connectionFactory = {
+            object : Fake("") {
+                override fun getInputStream(): java.io.InputStream {
+                    calls.incrementAndGet()
+                    started.countDown()
+                    check(release.await(8, java.util.concurrent.TimeUnit.SECONDS))
+                    val prompt =
+                        org.json
+                            .JSONObject(payload.toString())
+                            .getJSONArray("messages")
+                            .getJSONObject(1)
+                            .getString("content")
+                    return ("data: {\"choices\":[{\"delta\":{\"content\":\"reply " +
+                            prompt +
+                            "\"},\"finish_reason\":\"stop\"}]}\n")
+                        .byteInputStream()
+                }
+            }
+        }
+        listOf(one, two, three).forEach { c ->
+            ChatStore.appendUser(c, c.id, "Off", false)
+            ChatRuntime.enqueue(job().copy(id = c.id, prompt = c.id))
+        }
+        try {
+            service.onStartCommand(null, 0, 1)
+            service.onStartCommand(null, 0, 2)
+            assertTrue(started.await(6, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(2, calls.get())
+            assertTrue(ChatRuntime.jobs.getValue(three.id).phase.contains("Queued"))
+            release.countDown()
+            val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+            for (i in 1..250) {
+                main.idle()
+                if (ChatRuntime.jobs.isEmpty()) break
+                Thread.sleep(10)
+            }
+            assertTrue(ChatRuntime.jobs.isEmpty())
+            assertEquals(3, calls.get())
+            for (c in listOf(one, two, three)) assertEquals(
+                "reply " + c.id,
+                c.messages.getJSONObject(1).getString("content"),
+            )
+        } finally {
+            release.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test
     fun searchSourceMetadataAndRetry() {
         val request = job().copy(search = "On", tavily = "test")
         val service = ChatService()
@@ -46,6 +189,7 @@ class ChatUiTest {
     @Test
     fun backgroundPreferenceAndIme() {
         app.getSharedPreferences("local", 0).edit().putInt("font", 20).apply()
+        ChatStore.init(app)
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val root = controller.get().findViewById<ViewGroup>(android.R.id.content)
         val drawer = root.descendants.filterIsInstance<DrawerLayout>().first()
@@ -65,19 +209,26 @@ class ChatUiTest {
         drawer.dispatchApplyWindowInsets(bars)
         assertTrue(drawer.getChildAt(0).paddingBottom >= 320)
         val work = job()
-        ChatRuntime.active = work
+        ChatRuntime.enqueue(work)
         controller.pause().stop()
         assertFalse(work.cancelled)
         controller.restart().start().resume()
         app.getSharedPreferences("local", 0).edit().putBoolean("background", false).apply()
         controller.pause().stop()
         assertTrue(work.cancelled)
-        ChatRuntime.active = null
+        ChatRuntime.jobs.clear()
+        ChatRuntime.errors.clear()
+        ChatRuntime.revisions.clear()
         controller.destroy()
     }
 
     @org.junit.Before
     fun resetProcessState() {
+        ChatStore.openDatabase = {
+            androidx.room.Room.inMemoryDatabaseBuilder(it, Vault::class.java)
+                .allowMainThreadQueries()
+                .build()
+        }
         ChatStore::class
             .java
             .getDeclaredField("initialized")
@@ -85,7 +236,9 @@ class ChatUiTest {
             .setBoolean(null, false)
         ChatStore.chats.clear()
         ChatStore.privateChat = null
-        ChatRuntime.active = null
+        ChatRuntime.jobs.clear()
+        ChatRuntime.errors.clear()
+        ChatRuntime.revisions.clear()
         ChatRuntime.drafts.clear()
         app.getSharedPreferences("local", 0).edit().clear().commit()
     }
@@ -107,7 +260,7 @@ class ChatUiTest {
             true,
         )
 
-    private class Fake(val data: String, val status: Int = 200) :
+    private open class Fake(val data: String, val status: Int = 200) :
         java.net.HttpURLConnection(java.net.URL("https://example.com")) {
         var closed = false
 
@@ -115,9 +268,11 @@ class ChatUiTest {
 
         override fun getContentType() = "text/event-stream"
 
-        override fun getOutputStream() = java.io.ByteArrayOutputStream()
+        val payload = java.io.ByteArrayOutputStream()
 
-        override fun getInputStream() = data.byteInputStream()
+        override fun getOutputStream() = payload
+
+        override fun getInputStream(): java.io.InputStream = data.byteInputStream()
 
         override fun connect() {}
 
@@ -170,14 +325,16 @@ class ChatUiTest {
 
                 override fun usingProxy() = false
             }
-        ChatRuntime.active = request
-        ChatRuntime.stop()
+        ChatRuntime.enqueue(request)
+        ChatRuntime.stop(request)
         assertTrue(request.cancelled)
         assertTrue(latch.await(2, java.util.concurrent.TimeUnit.SECONDS))
         assertTrue(
             runCatching { ChatService().execute(request) }.exceptionOrNull() is InterruptedException
         )
-        ChatRuntime.active = null
+        ChatRuntime.jobs.clear()
+        ChatRuntime.errors.clear()
+        ChatRuntime.revisions.clear()
     }
 
     private val app: Application
@@ -203,6 +360,7 @@ class ChatUiTest {
             .putBoolean("asked_notify", true)
             .putInt("font", 20)
             .apply()
+        ChatStore.init(app)
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val root = controller.get().findViewById<ViewGroup>(android.R.id.content)
         fun text(name: String) =
@@ -231,13 +389,15 @@ class ChatUiTest {
         ChatStore.appendUser(c, "Request", "Off", false)
         val request = job().copy(id = c.id)
         request.partial = "Streaming now"
-        ChatRuntime.active = request
+        ChatRuntime.enqueue(request)
         controller.recreate()
         assertSame(request, ChatRuntime.active)
         val views = controller.get().findViewById<ViewGroup>(android.R.id.content).descendants
         assertTrue(views.any { it.contentDescription == "Stop generation" })
         assertEquals(1, c.messages.length())
-        ChatRuntime.active = null
+        ChatRuntime.jobs.clear()
+        ChatRuntime.errors.clear()
+        ChatRuntime.revisions.clear()
         controller.pause().stop().destroy()
     }
 
@@ -247,6 +407,7 @@ class ChatUiTest {
         prefs.edit().putBoolean("motion", false).putBoolean("asked_notify", true).apply()
         ChatStore.init(app)
         ChatStore.newChat()
+        ChatStore.init(app)
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         val root = activity.findViewById<ViewGroup>(android.R.id.content)

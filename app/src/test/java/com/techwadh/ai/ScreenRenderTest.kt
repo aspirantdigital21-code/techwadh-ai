@@ -40,6 +40,11 @@ class ScreenRenderTest {
 
     @Test
     fun screens() {
+        ChatStore.openDatabase = {
+            androidx.room.Room.inMemoryDatabaseBuilder(it, Vault::class.java)
+                .allowMainThreadQueries()
+                .build()
+        }
         val app = RuntimeEnvironment.getApplication()
         app.getSharedPreferences("local", 0)
             .edit()
@@ -47,7 +52,7 @@ class ScreenRenderTest {
             .putBoolean("motion", false)
             .apply()
         ChatStore.init(app)
-        ChatRuntime.active = null
+        ChatRuntime.jobs.clear()
         ChatStore.chats.clear()
         val c = ChatStore.newChat()
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
@@ -55,6 +60,33 @@ class ScreenRenderTest {
         fun click(text: String) =
             root().descendants.filterIsInstance<TextView>().first { it.text == text }.performClick()
         draw(root(), "home")
+        org.junit.Assert.assertFalse(
+            root().descendants.filterIsInstance<TextView>().any {
+                it.isShown && it.text.isEmpty() && it.compoundDrawables.first() != null
+            }
+        )
+        root().descendants.first { it.contentDescription == "Web search and tools" }.performClick()
+        val tools = ShadowDialog.getLatestDialog()
+        draw(tools.window!!.decorView, "tools")
+        tools
+            .findViewById<ViewGroup>(android.R.id.content)
+            .descendants
+            .filterIsInstance<TextView>()
+            .first { it.text.toString() == "Research depth" }
+            .performClick()
+        val research = ShadowDialog.getLatestDialog()
+        draw(research.window!!.decorView, "research")
+        research.dismiss()
+        ChatStore.projects.add(Project("sample", "Kotlin study", "A sample workspace", ""))
+        controller.get().projects()
+        val workspaces = ShadowDialog.getLatestDialog()
+        draw(workspaces.window!!.decorView, "projects")
+        workspaces.dismiss()
+        ChatStore.projects.clear()
+        controller.get().memories()
+        val memory = ShadowDialog.getLatestDialog()
+        draw(memory.window!!.decorView, "memory")
+        memory.dismiss()
         click("Ultra · Fast")
         val model = ShadowDialog.getLatestDialog()
         draw(model.window!!.decorView, "model")
@@ -94,7 +126,7 @@ class ScreenRenderTest {
         settings.dismiss()
         val next = ChatStore.newChat()
         ChatStore.appendUser(next, "Explain safe calls in Kotlin", "Off", false)
-        ChatRuntime.active =
+        ChatRuntime.jobs[next.id] =
             ChatRuntime.Job(
                 next.id,
                 "Explain safe calls in Kotlin",
@@ -112,7 +144,16 @@ class ScreenRenderTest {
             )
         controller.recreate()
         draw(root(), "loading")
-        ChatRuntime.active = null
+        ChatRuntime.jobs.getValue(next.id).phase = "Generating response…"
+        ChatRuntime.jobs.getValue(next.id).partial =
+            "## Safe calls\n\nThis is **bold** and `nullable`.\n\n```kotlin\nval length = name?.length"
+        controller.recreate()
+        draw(root(), "streaming")
+        val streaming =
+            root().descendants.filterIsInstance<TextView>().map { it.text.toString() }.toList()
+        org.junit.Assert.assertTrue(streaming.any { it.contains("This is bold") })
+        org.junit.Assert.assertTrue("Copy code" in streaming)
+        ChatRuntime.jobs.clear()
         controller.pause().stop().destroy()
     }
 }

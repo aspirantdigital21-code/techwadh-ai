@@ -41,7 +41,18 @@ jobs:
         with:
           gradle-version: '8.9'
       - name: Compile release and run unit tests
-        run: gradle :app:testReleaseUnitTest :app:assembleRelease --no-daemon -PciVersionCode="$GITHUB_RUN_NUMBER"
+        run: gradle :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintDebug :app:lintRelease :app:assembleRelease --no-daemon -PciVersionCode="$GITHUB_RUN_NUMBER"
+      - name: Collect test reports and synthetic Android renders
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-verification
+          path: |
+            app/build/reports/tests/
+            app/build/reports/lint-results-*.txt
+            app/build/reports/native-views/
+            app/build/reports/room-benchmark.txt
+          retention-days: 7
       - name: Sign and verify APK
         shell: bash
         env:
@@ -60,13 +71,14 @@ jobs:
           unset KEYSTORE_B64
           BT="$ANDROID_HOME/build-tools/35.0.0"
           mkdir -p dist
-          "$BT/zipalign" -f -p 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/zipalign" -f -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
           "$BT/apksigner" sign --ks "$KS" --ks-type PKCS12 --ks-key-alias techwadh --ks-pass env:KS_PASS --key-pass env:KS_PASS --out dist/Techwadh-AI.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/zipalign" -c -P 16 4 dist/Techwadh-AI.apk
           "$BT/apksigner" verify --verbose --print-certs dist/Techwadh-AI.apk | tee "$RUNNER_TEMP/verify.txt"
           actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/verify.txt" | tr '[:upper:]' '[:lower:]')
           expected=$(printf '%s' "$EXPECTED_CERT" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
           [[ "$actual" =~ ^[0-9a-f]{64}$ && "$actual" == "$expected" ]] || { echo "Signing certificate mismatch"; exit 1; }
-          (cd dist && sha256sum Techwadh-AI.apk > SHA256SUMS)
+          (cd dist && sha256sum Techwadh-AI.apk > SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: Publish verified APK to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
